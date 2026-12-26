@@ -1,6 +1,7 @@
 import re
 import time
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -9,14 +10,23 @@ st.set_page_config(page_title="Dashboard Monitoring FTR", layout="wide")
 
 SHEET_URL = "https://docs.google.com/spreadsheets/d/1qbGJUHhpExzPT8hlajhQbhpN3U8E0f-GQOn4J9Nh7vc/edit?usp=sharing"
 SHEET_TABS = ["PLAN_FTR", "PIC reporting"]
+# Isi gid tab jika ingin memakai export CSV langsung (lebih aman untuk kolom campuran hasil copy-paste Excel)
+SHEET_GIDS = {
+    "PLAN_FTR": "919788968",
+}
 
+TOTAL_COLOR = "#6366F1"  # Indigo: kontras jelas di Light mode & Dark mode
 STATUS_ORDER = ["on plan", "On Cek", "Submit", "re DT"]
 STATUS_COLORS = {
     "on plan": "#D97706",
-    "On Cek": "#2563EB",
+    "On Cek": "#3B82F6",
     "Submit": "#059669",
-    "re DT": "#DC2626",
+    "re DT": "#EF4444",
 }
+
+GRID_COLOR = "rgba(148, 163, 184, 0.25)"
+ZERO_LINE_COLOR = "rgba(148, 163, 184, 0.40)"
+BAR_SELECT_LINE = "rgba(148, 163, 184, 0.95)"
 
 MONTH_ID_MAP = {
     r"\bjanuari\b|\bjan\b": "Jan",
@@ -33,32 +43,70 @@ MONTH_ID_MAP = {
     r"\bdesember\b|\bdes\b|\bdec\b": "Dec",
 }
 
+DATE_EMPTY_LABEL = "(Tanggal Kosong / Cek Format)"
+
+# Warna kartu otomatis mengikuti tema Streamlit (Light / Dark / System)
 st.markdown("""
 <style>
 .kpi-card {
-    background: #FFFFFF;
-    border: 1px solid #CBD5E1;
+    background: var(--secondary-background-color);
+    border: 1px solid rgba(148, 163, 184, 0.35);
     border-radius: 10px;
     padding: 14px 16px 12px 16px;
-    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
     margin-bottom: 6px;
 }
-.kpi-label { font-size: 0.92rem; font-weight: 700; color: #334155; margin-bottom: 2px; }
-.kpi-value { font-size: 2.1rem; font-weight: 800; line-height: 1.15; }
-.kpi-sub   { font-size: 0.80rem; color: #64748B; margin-top: 4px; }
+.kpi-label {
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: var(--text-color);
+    opacity: 0.90;
+    margin-bottom: 2px;
+}
+.kpi-value {
+    font-size: 2.1rem;
+    font-weight: 800;
+    line-height: 1.15;
+}
+.kpi-sub {
+    font-size: 0.80rem;
+    color: var(--text-color);
+    opacity: 0.72;
+    margin-top: 4px;
+}
 </style>
 """, unsafe_allow_html=True)
 
+def hex_to_rgba(hex_color: str, alpha: float = 1.0) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+def clean_text(series: pd.Series) -> pd.Series:
+    """Bersihkan spasi tersembunyi (\xa0) & spasi berlebih hasil copy-paste dari Excel."""
+    return (
+        series.fillna("")
+        .astype(str)
+        .str.replace("\xa0", " ", regex=False)
+        .str.replace(r"[\r\n\t]+", " ", regex=True)
+        .str.strip()
+    )
+
 def parse_sheet_date(series: pd.Series) -> pd.Series:
-    """Mendukung format tanggal bahasa Indonesia (mis. '26-Des-26')."""
+    """Mendukung format tanggal bahasa Indonesia, Inggris, maupun campuran (mis. '26-Des-26' & '25-Dec-26')."""
     def replace_id_month(val):
-        if pd.isna(val):
+        out = str(val).replace("\xa0", " ").strip()
+        if not out or out.lower() in ("nan", "none"):
             return ""
-        out = str(val).strip()
         for pat, eng in MONTH_ID_MAP.items():
             out = re.sub(pat, eng, out, flags=re.IGNORECASE)
         return out
-    return pd.to_datetime(series.apply(replace_id_month), dayfirst=True, errors="coerce").dt.date
+
+    cleaned = series.apply(replace_id_month)
+    try:
+        return pd.to_datetime(cleaned, dayfirst=True, format="mixed", errors="coerce").dt.date
+    except TypeError:
+        return pd.to_datetime(cleaned, dayfirst=True, errors="coerce").dt.date
 
 def normalize_status(val) -> str:
     s = str(val).strip().lower()
@@ -79,25 +127,38 @@ def normalize_remark(val) -> str:
         return "On Plan"
     if low == "ijin mc":
         return "Ijin MC"
-    if low == "ijin nikah":
-        return "Ijin Nikah"
     return s.title()
 
-@st.cache_data(ttl=60, show_spinner="Mengambil data terbaru dari Google Sheets...")
-def load_gsheet(sheet_url: str, tab_name: str, cache_buster: int = 0) -> pd.DataFrame:
+@st.cache_data(ttl=10, show_spinner="Mengambil data terbaru dari Google Sheets...")
+def load_gsheet(sheet_url: str, tab_name: str, cache_buster: int = 0) -> tuple[pd.DataFrame, str]:
     m = re.search(r"/d/([a-zA-Z0-9_-]+)", sheet_url)
     if not m:
         raise ValueError("URL Google Sheets tidak valid.")
     sheet_id = m.group(1)
+    gid = SHEET_GIDS.get(tab_name)
     encoded_tab = urllib.parse.quote(tab_name.strip())
-    csv_url = (
-        f"https://docs.google.com/spreadsheets/d/{sheet_id}"
-        f"/gviz/tq?tqx=out:csv&sheet={encoded_tab}&_ts={cache_buster}"
-    )
-    df = pd.read_csv(csv_url)
-    df.columns = [str(c).strip() for c in df.columns]
-    df = df.loc[:, ~pd.Index(df.columns).str.startswith("Unnamed")].copy()
-    return df
+
+    candidates = []
+    if gid:
+        candidates.append((
+            "export CSV",
+            f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}&_ts={cache_buster}",
+        ))
+    candidates.append((
+        "gviz CSV",
+        f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={encoded_tab}&_ts={cache_buster}",
+    ))
+
+    last_err = None
+    for src_label, csv_url in candidates:
+        try:
+            df = pd.read_csv(csv_url, dtype=str, keep_default_na=False)
+            df.columns = [str(c).replace("\xa0", " ").strip() for c in df.columns]
+            df = df.loc[:, ~pd.Index(df.columns).str.startswith("Unnamed")].copy()
+            return df, src_label
+        except Exception as e:
+            last_err = e
+    raise last_err
 
 if "selected_status" not in st.session_state:
     st.session_state["selected_status"] = None
@@ -142,13 +203,15 @@ with h_right:
         st.rerun()
 
 try:
-    df = load_gsheet(SHEET_URL, tab_name, st.session_state["refresh_tick"])
+    df, source_mode = load_gsheet(SHEET_URL, tab_name, st.session_state["refresh_tick"])
 except Exception as e:
     st.error(
         "Gagal membaca Google Sheets. Pastikan akses 'Anyone with the link' aktif "
         f"dan nama tab '{tab_name}' sesuai. Detail: {e}"
     )
     st.stop()
+
+now_wib = datetime.now(timezone(timedelta(hours=7))).strftime("%H:%M:%S WIB")
 
 # ==========================================================
 # TAMPILAN 1: TAB PLAN_FTR
@@ -160,27 +223,53 @@ if tab_name == "PLAN_FTR":
         st.error(f"Kolom wajib tidak ditemukan pada tab '{tab_name}': {missing}")
         st.stop()
 
-    df["Plan Report_Date"] = parse_sheet_date(df["Plan Report_Date"])
-    for col in ["SITE ID", "PIC Reporting", "PIC Review", "Region", "Report Status"]:
-        df[col] = df[col].fillna("").astype(str).str.strip()
+    for col in ["Plan Report_Date", "SITE ID", "SITE NAME", "Region", "Band Submit", "PIC Reporting", "PIC Review", "Report Status"]:
+        if col in df.columns:
+            df[col] = clean_text(df[col])
+
     df = df[df["SITE ID"] != ""].copy()
+    df["Tanggal Asli"] = df["Plan Report_Date"]
+    df["Plan Report_Date"] = parse_sheet_date(df["Plan Report_Date"])
+    df["Tanggal Filter"] = df["Plan Report_Date"].apply(
+        lambda d: DATE_EMPTY_LABEL if pd.isna(d) else str(d)
+    )
     df["Status Rapi"] = df["Report Status"].apply(normalize_status)
 
-    # --- Baris Filter Atas ---
+    date_options = sorted(df["Tanggal Filter"].unique().tolist())
+    reviews = sorted([r for r in df["PIC Review"].unique() if r])
+    regions = sorted([r for r in df["Region"].unique() if r])
+
+    st.caption(
+        f"Sumber: `{source_mode}` | Tab: `{tab_name}` | Total terbaca: **{len(df)} baris** "
+        f"| Tanggal: `{', '.join(date_options)}` | Dicek pukul `{now_wib}`"
+    )
+
     f1, f2, f3 = st.columns(3)
     with f1:
-        dates = sorted(df["Plan Report_Date"].dropna().unique().tolist())
-        sel_dates = st.multiselect("Plan Report_Date", dates, default=dates)
+        sel_dates = st.multiselect(
+            "Plan Report_Date",
+            date_options,
+            default=date_options,
+            key=f"ms_date_{'|'.join(date_options)}",
+        )
     with f2:
-        reviews = sorted([r for r in df["PIC Review"].unique() if r])
-        sel_reviews = st.multiselect("PIC Review", reviews, default=reviews)
+        sel_reviews = st.multiselect(
+            "PIC Review",
+            reviews,
+            default=reviews,
+            key=f"ms_rev_{'|'.join(reviews)}",
+        )
     with f3:
-        regions = sorted([r for r in df["Region"].unique() if r])
-        sel_regions = st.multiselect("Region", regions, default=regions)
+        sel_regions = st.multiselect(
+            "Region",
+            regions,
+            default=regions,
+            key=f"ms_reg_{'|'.join(regions)}",
+        )
 
     df_filt = df.copy()
     if sel_dates:
-        df_filt = df_filt[df_filt["Plan Report_Date"].isin(sel_dates)]
+        df_filt = df_filt[df_filt["Tanggal Filter"].isin(sel_dates)]
     if sel_reviews:
         df_filt = df_filt[df_filt["PIC Review"].isin(sel_reviews)]
     if sel_regions:
@@ -196,11 +285,11 @@ if tab_name == "PLAN_FTR":
         return cnt_site, cnt_pic, f"{pct:.1f}%".replace(".", ",")
 
     kpi_defs = [
-        ("Jumlah SITE ID", total_site, "100,0% total plan", "#1E3A5F", None, "Tampilkan Semua"),
-        ("on plan", *status_stats("on plan"), "#D97706", "on plan"),
-        ("re DT", *status_stats("re DT"), "#DC2626", "re DT"),
-        ("Submit", *status_stats("Submit"), "#059669", "Submit"),
-        ("On Cek", *status_stats("On Cek"), "#2563EB", "On Cek"),
+        ("Jumlah SITE ID", total_site, "100,0% total plan", TOTAL_COLOR, None, "Tampilkan Semua"),
+        ("on plan", *status_stats("on plan"), STATUS_COLORS["on plan"], "on plan"),
+        ("re DT", *status_stats("re DT"), STATUS_COLORS["re DT"], "re DT"),
+        ("Submit", *status_stats("Submit"), STATUS_COLORS["Submit"], "Submit"),
+        ("On Cek", *status_stats("On Cek"), STATUS_COLORS["On Cek"], "On Cek"),
     ]
 
     cols_kpi = st.columns(5)
@@ -208,10 +297,12 @@ if tab_name == "PLAN_FTR":
         with col:
             if item[0] == "Jumlah SITE ID":
                 label, val, sub_txt, color, target, btn_txt = item
+                val_color = "var(--text-color)"
             else:
                 label, val, cnt_pic, pct_txt, color, target = item
                 sub_txt = f"{pct_txt} ({cnt_pic} PIC)" if val > 0 else "0,0% (belum ada)"
                 btn_txt = f"Filter {label}"
+                val_color = color
 
             is_active = (st.session_state["selected_status"] == target)
             border_css = (
@@ -222,7 +313,7 @@ if tab_name == "PLAN_FTR":
             st.markdown(
                 f'<div class="kpi-card" style="{border_css}">'
                 f'<div class="kpi-label">{label}</div>'
-                f'<div class="kpi-value" style="color:{color};">{val}</div>'
+                f'<div class="kpi-value" style="color:{val_color};">{val}</div>'
                 f'<div class="kpi-sub">{sub_txt}</div>'
                 f'</div>',
                 unsafe_allow_html=True,
@@ -242,14 +333,21 @@ if tab_name == "PLAN_FTR":
 
     with col_left:
         status_vals = [int(df_filt.loc[df_filt["Status Rapi"] == s, "SITE ID"].nunique()) for s in STATUS_ORDER]
+        bar_colors = [
+            hex_to_rgba(STATUS_COLORS[s], 1.0 if (selected_status is None or s == selected_status) else 0.32)
+            for s in STATUS_ORDER
+        ]
         fig_status = go.Figure(
             data=[
                 go.Bar(
                     x=STATUS_ORDER,
                     y=status_vals,
-                    marker_color=[STATUS_COLORS[s] for s in STATUS_ORDER],
-                    marker_line_color=["#0F172A" if s == selected_status else "rgba(0,0,0,0)" for s in STATUS_ORDER],
-                    marker_line_width=[2.5 if s == selected_status else 0 for s in STATUS_ORDER],
+                    marker_color=bar_colors,
+                    marker_line_color=[
+                        BAR_SELECT_LINE if s == selected_status else "rgba(0,0,0,0)"
+                        for s in STATUS_ORDER
+                    ],
+                    marker_line_width=[2.0 if s == selected_status else 0 for s in STATUS_ORDER],
                     text=[
                         f"<b>{v}</b><br>({v/total_site*100:.1f}%)".replace(".", ",") if total_site > 0 else "0"
                         for v in status_vals
@@ -262,15 +360,20 @@ if tab_name == "PLAN_FTR":
         fig_status.update_layout(
             title="1. Report Status (Klik Batang untuk Filter)",
             yaxis_title="Jumlah SITE ID",
-            yaxis=dict(range=[0, max(status_vals + [5]) * 1.28], gridcolor="#E2E8F0"),
-            plot_bgcolor="white",
-            paper_bgcolor="white",
+            yaxis=dict(
+                range=[0, max(status_vals + [5]) * 1.28],
+                gridcolor=GRID_COLOR,
+                zerolinecolor=ZERO_LINE_COLOR,
+            ),
+            plot_bgcolor="rgba(0,0,0,0)",
+            paper_bgcolor="rgba(0,0,0,0)",
             margin=dict(l=20, r=20, t=55, b=20),
             height=440,
         )
         event = st.plotly_chart(
             fig_status,
             use_container_width=True,
+            theme="streamlit",
             on_select="rerun",
             selection_mode="points",
             key="chart_status",
@@ -301,7 +404,7 @@ if tab_name == "PLAN_FTR":
                         x=pic_df["Jumlah"],
                         y=pic_df["PIC Reporting"],
                         orientation="h",
-                        marker_color=STATUS_COLORS.get(selected_status, "#1E3A5F"),
+                        marker_color=STATUS_COLORS.get(selected_status, TOTAL_COLOR),
                         text=pic_df["Jumlah"],
                         textposition="outside",
                         cliponaxis=False,
@@ -311,17 +414,22 @@ if tab_name == "PLAN_FTR":
             fig_pic.update_layout(
                 title=f"2. PIC Reporting ({title_label}) — {len(pic_df)} PIC, {int(pic_df['Jumlah'].sum())} Site",
                 xaxis_title="Jumlah SITE ID",
-                xaxis=dict(dtick=1, range=[0, max(int(pic_df["Jumlah"].max()), 1) * 1.25], gridcolor="#E2E8F0"),
-                plot_bgcolor="white",
-                paper_bgcolor="white",
+                xaxis=dict(
+                    dtick=1,
+                    range=[0, max(int(pic_df["Jumlah"].max()), 1) * 1.25],
+                    gridcolor=GRID_COLOR,
+                    zerolinecolor=ZERO_LINE_COLOR,
+                ),
+                plot_bgcolor="rgba(0,0,0,0)",
+                paper_bgcolor="rgba(0,0,0,0)",
                 margin=dict(l=10, r=30, t=55, b=20),
                 height=max(440, len(pic_df) * 22 + 110),
             )
-            st.plotly_chart(fig_pic, use_container_width=True)
+            st.plotly_chart(fig_pic, use_container_width=True, theme="streamlit")
 
     st.subheader(f"Detail Site ({selected_status or 'Semua Status'})")
     detail_cols = [
-        c for c in ["Plan Report_Date", "SITE ID", "SITE NAME", "Region", "Band Submit", "PIC Reporting", "PIC Review", "Report Status"]
+        c for c in ["Plan Report_Date", "Tanggal Asli", "SITE ID", "SITE NAME", "Region", "Band Submit", "PIC Reporting", "PIC Review", "Report Status"]
         if c in sub_df.columns
     ]
     st.dataframe(sub_df[detail_cols].reset_index(drop=True), use_container_width=True, hide_index=True)
@@ -336,19 +444,36 @@ elif tab_name == "PIC reporting":
         st.error(f"Kolom wajib tidak ditemukan pada tab '{tab_name}': {missing}")
         st.stop()
 
-    for col in ["PTNW ID", "Nama", "SOW", "Remark"]:
-        df[col] = df[col].fillna("").astype(str).str.strip()
+    for col in ["No", "PTNW ID", "Nama", "SOW", "Remark"]:
+        if col in df.columns:
+            df[col] = clean_text(df[col])
+
     df = df[df["PTNW ID"] != ""].copy()
     df["Remark Rapi"] = df["Remark"].apply(normalize_remark)
 
-    # --- Filter Atas ---
+    sow_opts = sorted([s for s in df["SOW"].unique() if s])
+    remark_opts = sorted(df["Remark Rapi"].unique().tolist())
+
+    st.caption(
+        f"Sumber: `{source_mode}` | Tab: `{tab_name}` | Total terbaca: **{len(df)} baris** "
+        f"| Dicek pukul `{now_wib}`"
+    )
+
     f1, f2 = st.columns(2)
     with f1:
-        sow_opts = sorted([s for s in df["SOW"].unique() if s])
-        sel_sow = st.multiselect("SOW", sow_opts, default=sow_opts)
+        sel_sow = st.multiselect(
+            "SOW",
+            sow_opts,
+            default=sow_opts,
+            key=f"ms_sow_{'|'.join(sow_opts)}",
+        )
     with f2:
-        remark_opts = sorted(df["Remark Rapi"].unique().tolist())
-        sel_remarks = st.multiselect("Remark", remark_opts, default=remark_opts)
+        sel_remarks = st.multiselect(
+            "Remark",
+            remark_opts,
+            default=remark_opts,
+            key=f"ms_rem_{'|'.join(remark_opts)}",
+        )
 
     df_filt = df.copy()
     if sel_sow:
@@ -363,13 +488,13 @@ elif tab_name == "PIC reporting":
     pct_non_plan = f"{(cnt_non_plan / total_pic * 100):.1f}%".replace(".", ",") if total_pic > 0 else "0,0%"
 
     kpi_pic = [
-        ("Total PIC Reporting", total_pic, "100,0% terdaftar", "#1E3A5F", None, "Tampilkan Semua"),
-        ("On Plan", cnt_on_plan, f"{pct_on_plan} aktif", "#059669", "On Plan", "Filter On Plan"),
-        ("Tidak On Plan (Ijin / Lainnya)", cnt_non_plan, f"{pct_non_plan} tidak aktif", "#D97706", "__NON_PLAN__", "Filter Ijin / Lainnya"),
+        ("Total PIC Reporting", total_pic, "100,0% terdaftar", TOTAL_COLOR, "var(--text-color)", None, "Tampilkan Semua"),
+        ("On Plan", cnt_on_plan, f"{pct_on_plan} aktif", "#059669", "#059669", "On Plan", "Filter On Plan"),
+        ("Tidak On Plan (Ijin / Lainnya)", cnt_non_plan, f"{pct_non_plan} tidak aktif", "#D97706", "#D97706", "__NON_PLAN__", "Filter Ijin / Lainnya"),
     ]
 
     cols_kpi = st.columns(3)
-    for col, (label, val, sub_txt, color, target, btn_txt) in zip(cols_kpi, kpi_pic):
+    for col, (label, val, sub_txt, color, val_color, target, btn_txt) in zip(cols_kpi, kpi_pic):
         with col:
             is_active = (st.session_state["selected_remark"] == target)
             border_css = (
@@ -380,7 +505,7 @@ elif tab_name == "PIC reporting":
             st.markdown(
                 f'<div class="kpi-card" style="{border_css}">'
                 f'<div class="kpi-label">{label}</div>'
-                f'<div class="kpi-value" style="color:{color};">{val}</div>'
+                f'<div class="kpi-value" style="color:{val_color};">{val}</div>'
                 f'<div class="kpi-sub">{sub_txt}</div>'
                 f'</div>',
                 unsafe_allow_html=True,
@@ -405,7 +530,11 @@ elif tab_name == "PIC reporting":
             .reset_index(name="Jumlah")
             .sort_values(["Jumlah", "Remark Rapi"], ascending=[False, True])
         )
-        bar_colors = ["#059669" if r == "On Plan" else "#D97706" for r in rem_df["Remark Rapi"]]
+        bar_colors = []
+        for r in rem_df["Remark Rapi"]:
+            base_c = "#059669" if r == "On Plan" else "#D97706"
+            alpha = 1.0 if (selected_remark is None or (selected_remark == "__NON_PLAN__" and r != "On Plan") or r == selected_remark) else 0.32
+            bar_colors.append(hex_to_rgba(base_c, alpha))
         fig_rem = go.Figure(
             data=[
                 go.Bar(
@@ -413,10 +542,10 @@ elif tab_name == "PIC reporting":
                     y=rem_df["Jumlah"],
                     marker_color=bar_colors,
                     marker_line_color=[
-                        "#0F172A" if r == selected_remark else "rgba(0,0,0,0)"
+                        BAR_SELECT_LINE if r == selected_remark else "rgba(0,0,0,0)"
                         for r in rem_df["Remark Rapi"]
                     ],
-                    marker_line_width=[2.5 if r == selected_remark else 0 for r in rem_df["Remark Rapi"]],
+                    marker_line_width=[2.0 if r == selected_remark else 0 for r in rem_df["Remark Rapi"]],
                     text=[
                         f"<b>{v}</b><br>({v/total_pic*100:.1f}%)".replace(".", ",") if total_pic > 0 else "0"
                         for v in rem_df["Jumlah"]
@@ -431,16 +560,18 @@ elif tab_name == "PIC reporting":
             yaxis_title="Jumlah PIC",
             yaxis=dict(
                 range=[0, max(int(rem_df["Jumlah"].max()) if not rem_df.empty else 5, 5) * 1.28],
-                gridcolor="#E2E8F0",
+                gridcolor=GRID_COLOR,
+                zerolinecolor=ZERO_LINE_COLOR,
             ),
-            plot_bgcolor="white",
-            paper_bgcolor="white",
+            plot_bgcolor="rgba(0,0,0,0)",
+            paper_bgcolor="rgba(0,0,0,0)",
             margin=dict(l=20, r=20, t=55, b=20),
             height=400,
         )
         ev_rem = st.plotly_chart(
             fig_rem,
             use_container_width=True,
+            theme="streamlit",
             on_select="rerun",
             selection_mode="points",
             key="chart_remark",
