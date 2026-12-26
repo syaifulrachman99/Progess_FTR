@@ -45,7 +45,6 @@ MONTH_ID_MAP = {
 }
 
 DATE_EMPTY_LABEL = "(Tanggal Kosong / Cek Format)"
-REMARK_EMPTY_LABEL = "(Kosong)"
 
 # Warna kartu otomatis mengikuti tema Streamlit (Light / Dark / System)
 st.markdown("""
@@ -259,12 +258,11 @@ if tab_name == "PLAN_FTR":
         lambda d: DATE_EMPTY_LABEL if pd.isna(d) else str(d)
     )
     df["Status Rapi"] = df["Report Status"].apply(normalize_status)
-    df["Remark Filter"] = df["Remark"].replace("", REMARK_EMPTY_LABEL)
 
     date_options = sorted(df["Tanggal Filter"].unique().tolist())
     reviews = sorted([r for r in df["PIC Review"].unique() if r])
     regions = sorted([r for r in df["Region"].unique() if r])
-    remark_options = sorted([r for r in df["Remark Filter"].unique() if r])
+    pic_options = sorted([p for p in df["PIC Reporting"].unique() if p])
 
     st.caption(
         f"Sumber: `{source_mode}` | Tab: `{tab_name}` | Total terbaca: **{len(df)} baris** "
@@ -294,12 +292,12 @@ if tab_name == "PLAN_FTR":
             key=f"ms_reg_{'|'.join(regions)}",
         )
     with f4:
-        sel_remarks = st.multiselect(
-            "Remark",
-            remark_options,
+        sel_pics = st.multiselect(
+            "PIC Reporting",
+            pic_options,
             default=[],
-            placeholder="Semua Remark",
-            key=f"ms_plan_rem_{'|'.join(remark_options)}",
+            placeholder="Semua PIC Reporting",
+            key=f"ms_plan_pic_{'|'.join(pic_options)}",
         )
 
     df_filt = df.copy()
@@ -309,8 +307,8 @@ if tab_name == "PLAN_FTR":
         df_filt = df_filt[df_filt["PIC Review"].isin(sel_reviews)]
     if sel_regions:
         df_filt = df_filt[df_filt["Region"].isin(sel_regions)]
-    if sel_remarks:
-        df_filt = df_filt[df_filt["Remark Filter"].isin(sel_remarks)]
+    if sel_pics:
+        df_filt = df_filt[df_filt["PIC Reporting"].isin(sel_pics)]
 
     total_site = int(df_filt["SITE ID"].nunique())
 
