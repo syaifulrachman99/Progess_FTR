@@ -16,11 +16,12 @@ SHEET_GIDS = {
 }
 
 TOTAL_COLOR = "#6366F1"  # Indigo: kontras jelas di Light mode & Dark mode
-STATUS_ORDER = ["on plan", "On Cek", "Submit", "re DT"]
+STATUS_ORDER = ["on plan", "On Cek", "Submit", "Hold", "re DT"]
 STATUS_COLORS = {
     "on plan": "#D97706",
     "On Cek": "#3B82F6",
     "Submit": "#059669",
+    "Hold": "#64748B",   # Slate abu-abu: kontras jelas di Light/Dark & beda dari status lain
     "re DT": "#EF4444",
 }
 
@@ -44,6 +45,7 @@ MONTH_ID_MAP = {
 }
 
 DATE_EMPTY_LABEL = "(Tanggal Kosong / Cek Format)"
+REMARK_EMPTY_LABEL = "(Kosong)"
 
 # Warna kartu otomatis mengikuti tema Streamlit (Light / Dark / System)
 st.markdown("""
@@ -52,27 +54,33 @@ st.markdown("""
     background: var(--secondary-background-color);
     border: 1px solid rgba(148, 163, 184, 0.35);
     border-radius: 10px;
-    padding: 14px 16px 12px 16px;
+    padding: 12px 12px 10px 12px;
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
     margin-bottom: 6px;
 }
 .kpi-label {
-    font-size: 0.92rem;
+    font-size: 0.86rem;
     font-weight: 700;
     color: var(--text-color);
     opacity: 0.90;
     margin-bottom: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .kpi-value {
-    font-size: 2.1rem;
+    font-size: 1.9rem;
     font-weight: 800;
     line-height: 1.15;
 }
 .kpi-sub {
-    font-size: 0.80rem;
+    font-size: 0.76rem;
     color: var(--text-color);
     opacity: 0.72;
     margin-top: 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 </style>
 """, unsafe_allow_html=True)
@@ -114,6 +122,8 @@ def normalize_status(val) -> str:
         "on plan": "on plan",
         "on cek": "On Cek",
         "submit": "Submit",
+        "hold": "Hold",
+        "on hold": "Hold",
         "re dt": "re DT",
     }
     return mapping.get(s, str(val).strip())
@@ -125,9 +135,14 @@ def normalize_remark(val) -> str:
     low = s.lower()
     if low == "on plan":
         return "On Plan"
-    if low == "ijin mc":
-        return "Ijin MC"
-    return s.title()
+    return re.sub(r"\bmc\b", "MC", s.title(), flags=re.IGNORECASE)
+
+def resolve_col_name(df: pd.DataFrame, target: str):
+    """Cari nama kolom secara case-insensitive (mis. 'Remark' atau 'remark')."""
+    for c in df.columns:
+        if c.strip().lower() == target.strip().lower():
+            return c
+    return None
 
 @st.cache_data(ttl=10, show_spinner="Mengambil data terbaru dari Google Sheets...")
 def load_gsheet(sheet_url: str, tab_name: str, cache_buster: int = 0) -> tuple[pd.DataFrame, str]:
@@ -223,7 +238,17 @@ if tab_name == "PLAN_FTR":
         st.error(f"Kolom wajib tidak ditemukan pada tab '{tab_name}': {missing}")
         st.stop()
 
-    for col in ["Plan Report_Date", "SITE ID", "SITE NAME", "Region", "Band Submit", "PIC Reporting", "PIC Review", "Report Status"]:
+    # Deteksi kolom Remark tanpa sensitif huruf besar/kecil ('Remark' / 'remark')
+    remark_col_raw = resolve_col_name(df, "Remark")
+    if remark_col_raw and remark_col_raw != "Remark":
+        df = df.rename(columns={remark_col_raw: "Remark"})
+    elif remark_col_raw is None:
+        df["Remark"] = ""
+
+    for col in [
+        "Plan Report_Date", "SITE ID", "SITE NAME", "Region",
+        "Band Submit", "PIC Reporting", "PIC Review", "Report Status", "Remark",
+    ]:
         if col in df.columns:
             df[col] = clean_text(df[col])
 
@@ -234,17 +259,19 @@ if tab_name == "PLAN_FTR":
         lambda d: DATE_EMPTY_LABEL if pd.isna(d) else str(d)
     )
     df["Status Rapi"] = df["Report Status"].apply(normalize_status)
+    df["Remark Filter"] = df["Remark"].replace("", REMARK_EMPTY_LABEL)
 
     date_options = sorted(df["Tanggal Filter"].unique().tolist())
     reviews = sorted([r for r in df["PIC Review"].unique() if r])
     regions = sorted([r for r in df["Region"].unique() if r])
+    remark_options = sorted([r for r in df["Remark Filter"].unique() if r])
 
     st.caption(
         f"Sumber: `{source_mode}` | Tab: `{tab_name}` | Total terbaca: **{len(df)} baris** "
         f"| Tanggal: `{', '.join(date_options)}` | Dicek pukul `{now_wib}`"
     )
 
-    f1, f2, f3 = st.columns(3)
+    f1, f2, f3, f4 = st.columns(4)
     with f1:
         sel_dates = st.multiselect(
             "Plan Report_Date",
@@ -266,6 +293,14 @@ if tab_name == "PLAN_FTR":
             default=regions,
             key=f"ms_reg_{'|'.join(regions)}",
         )
+    with f4:
+        sel_remarks = st.multiselect(
+            "Remark",
+            remark_options,
+            default=[],
+            placeholder="Semua Remark",
+            key=f"ms_plan_rem_{'|'.join(remark_options)}",
+        )
 
     df_filt = df.copy()
     if sel_dates:
@@ -274,6 +309,8 @@ if tab_name == "PLAN_FTR":
         df_filt = df_filt[df_filt["PIC Review"].isin(sel_reviews)]
     if sel_regions:
         df_filt = df_filt[df_filt["Region"].isin(sel_regions)]
+    if sel_remarks:
+        df_filt = df_filt[df_filt["Remark Filter"].isin(sel_remarks)]
 
     total_site = int(df_filt["SITE ID"].nunique())
 
@@ -285,14 +322,15 @@ if tab_name == "PLAN_FTR":
         return cnt_site, cnt_pic, f"{pct:.1f}%".replace(".", ",")
 
     kpi_defs = [
-        ("Jumlah SITE ID", total_site, "100,0% total plan", TOTAL_COLOR, None, "Tampilkan Semua"),
+        ("Jumlah SITE ID", total_site, "100,0% total plan", TOTAL_COLOR, None, "Semua"),
         ("on plan", *status_stats("on plan"), STATUS_COLORS["on plan"], "on plan"),
-        ("re DT", *status_stats("re DT"), STATUS_COLORS["re DT"], "re DT"),
-        ("Submit", *status_stats("Submit"), STATUS_COLORS["Submit"], "Submit"),
         ("On Cek", *status_stats("On Cek"), STATUS_COLORS["On Cek"], "On Cek"),
+        ("Submit", *status_stats("Submit"), STATUS_COLORS["Submit"], "Submit"),
+        ("Hold", *status_stats("Hold"), STATUS_COLORS["Hold"], "Hold"),
+        ("re DT", *status_stats("re DT"), STATUS_COLORS["re DT"], "re DT"),
     ]
 
-    cols_kpi = st.columns(5)
+    cols_kpi = st.columns(6)
     for col, item in zip(cols_kpi, kpi_defs):
         with col:
             if item[0] == "Jumlah SITE ID":
@@ -300,7 +338,7 @@ if tab_name == "PLAN_FTR":
                 val_color = "var(--text-color)"
             else:
                 label, val, cnt_pic, pct_txt, color, target = item
-                sub_txt = f"{pct_txt} ({cnt_pic} PIC)" if val > 0 else "0,0% (belum ada)"
+                sub_txt = f"{pct_txt} ({cnt_pic} PIC)" if val > 0 else "0,0% (0 PIC)"
                 btn_txt = f"Filter {label}"
                 val_color = color
 
@@ -329,7 +367,7 @@ if tab_name == "PLAN_FTR":
     st.divider()
 
     selected_status = st.session_state["selected_status"]
-    col_left, col_right = st.columns([1.0, 1.25])
+    col_left, col_right = st.columns([1.05, 1.2])
 
     with col_left:
         status_vals = [int(df_filt.loc[df_filt["Status Rapi"] == s, "SITE ID"].nunique()) for s in STATUS_ORDER]
@@ -429,7 +467,11 @@ if tab_name == "PLAN_FTR":
 
     st.subheader(f"Detail Site ({selected_status or 'Semua Status'})")
     detail_cols = [
-        c for c in ["Plan Report_Date", "Tanggal Asli", "SITE ID", "SITE NAME", "Region", "Band Submit", "PIC Reporting", "PIC Review", "Report Status"]
+        c for c in [
+            "Plan Report_Date", "Tanggal Asli", "SITE ID", "SITE NAME",
+            "Region", "Band Submit", "PIC Reporting", "PIC Review",
+            "Report Status", "Remark",
+        ]
         if c in sub_df.columns
     ]
     st.dataframe(sub_df[detail_cols].reset_index(drop=True), use_container_width=True, hide_index=True)
