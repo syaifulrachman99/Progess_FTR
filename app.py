@@ -16,13 +16,13 @@ SHEET_GIDS = {
 }
 
 TOTAL_COLOR = "#6366F1"  # Indigo: kontras jelas di Light mode & Dark mode
-STATUS_ORDER = ["on plan", "On Cek", "Submit", "Hold", "re DT"]
+STATUS_ORDER = ["on plan", "On Cek", "Submit", "Hold", "need redt"]
 STATUS_COLORS = {
     "on plan": "#D97706",
     "On Cek": "#3B82F6",
     "Submit": "#059669",
     "Hold": "#64748B",   # Slate abu-abu: kontras jelas di Light/Dark & beda dari status lain
-    "re DT": "#EF4444",
+    "need redt": "#EF4444",
 }
 
 GRID_COLOR = "rgba(148, 163, 184, 0.25)"
@@ -123,7 +123,7 @@ def normalize_status(val) -> str:
         "submit": "Submit",
         "hold": "Hold",
         "on hold": "Hold",
-        "re dt": "re DT",
+        "need redt": "need redt",
     }
     return mapping.get(s, str(val).strip())
 
@@ -325,7 +325,7 @@ if tab_name == "PLAN_FTR":
         ("On Cek", *status_stats("On Cek"), STATUS_COLORS["On Cek"], "On Cek"),
         ("Submit", *status_stats("Submit"), STATUS_COLORS["Submit"], "Submit"),
         ("Hold", *status_stats("Hold"), STATUS_COLORS["Hold"], "Hold"),
-        ("re DT", *status_stats("re DT"), STATUS_COLORS["re DT"], "re DT"),
+        ("need redt", *status_stats("need redt"), STATUS_COLORS["need redt"], "need redt"),
     ]
 
     cols_kpi = st.columns(6)
